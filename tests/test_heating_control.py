@@ -17,6 +17,7 @@ from custom_components.sat.const import (
     CONF_MINIMUM_SETPOINT,
     CONF_MODE,
     CONF_MODULATION_SUPPRESSION_DELAY_SECONDS,
+    CONF_MODULATION_SUPPRESSION_OFFSET_CELSIUS,
     CONF_OVERSHOOT_PROTECTION,
     DHW_FLAME_HOLD_SECONDS,
     DHW_IGNITION_GRACE_SECONDS,
@@ -196,9 +197,9 @@ async def test_continuous_allows_increase_when_requested_increases(heating_contr
 async def test_continuous_never_commands_above_maximum_setpoint(heating_control, coordinator):
     """A flow temperature above the maximum must not drag the setpoint up with it.
 
-    Measured on an ATAG A244EC: with maximum_setpoint 45 and flow at 81.2 C, continuous control published
-    max(requested, flow - offset) = 79.2 C. The boiler then fired to meet it and pushed flow higher still,
-    because that expression has no ceiling of its own.
+    Measured on a live install (ATAG A244EC, maximum_setpoint 45): flow 81.2 C produced a published setpoint of
+    max(requested, flow - offset) = 79.2 C, and it stayed there for hours. This test pins the commanded value
+    against the fixture's maximum; it does not reproduce the boiler's response to it.
     """
     await coordinator.async_set_boiler_temperature(81.2)
     await coordinator.async_set_heater_state(HeaterState.ON)
@@ -206,6 +207,38 @@ async def test_continuous_never_commands_above_maximum_setpoint(heating_control,
     await heating_control.update(_make_demand(45.0))
 
     assert heating_control.control_setpoint == coordinator._config.limits.maximum_setpoint
+
+
+async def test_continuous_recovers_when_the_previous_setpoint_is_above_the_maximum(heating_control, coordinator):
+    """The state the bug leaves behind: a setpoint already above the maximum must come back down.
+
+    The overshoot was a latch, not a transient. Once an episode had driven the setpoint to 79 C, later updates
+    took the decreasing branch and held min(flow - offset, previous), so it stayed pinned for as long as the
+    water was hot. This is the branch the live failure actually sat in.
+    """
+    heating_control._control_setpoint = 70.0
+    await coordinator.async_set_boiler_temperature(81.2)
+    await coordinator.async_set_heater_state(HeaterState.ON)
+
+    await heating_control.update(_make_demand(45.0))
+
+    assert heating_control.control_setpoint == coordinator._config.limits.maximum_setpoint
+
+
+async def test_continuous_offset_floor_still_lifts_the_setpoint_below_the_maximum(heating_control, coordinator):
+    """The offset floor is deliberate anti-short-cycling behaviour and the clamp must not remove it.
+
+    A boiler at 50 C with a 2 K offset publishes 48 C even though the request is 30 C, so the boiler is never
+    asked to drop to the request in one step. The clamp has to stay inert everywhere below the maximum.
+    """
+    await coordinator.async_set_boiler_temperature(50.0)
+    await coordinator.async_set_heater_state(HeaterState.ON)
+
+    await heating_control.update(_make_demand(30.0))
+
+    expected = 50.0 - OPTIONS_DEFAULTS[CONF_FLOW_SETPOINT_OFFSET_CELSIUS]
+    assert expected < coordinator._config.limits.maximum_setpoint
+    assert heating_control.control_setpoint == expected
 
 
 async def test_pwm_suppression_applied(hass, coordinator, monkeypatch):
@@ -227,11 +260,11 @@ async def test_pwm_suppression_applied(hass, coordinator, monkeypatch):
 
 
 async def test_pwm_suppression_never_commands_above_maximum_setpoint(hass, coordinator, monkeypatch):
-    """Suppression may hold just below the flow temperature, but never above the configured maximum.
+    """Suppression holds just below the flow temperature, but never above the configured maximum.
 
-    The flow temperature can sit above the maximum (residual heat, a closed circuit with nowhere to
-    dissipate, a boiler overshoot). Publishing flow - offset unclamped then asks the boiler to keep the
-    water there, which is how a 45 C configuration produced 81 C water on the live install.
+    The flow temperature can sit above the maximum (residual heat, a boiler overshoot, a closed circuit with
+    nowhere to dissipate). Publishing flow - offset unclamped then asks the boiler to keep the water there:
+    measured on the live install, this path carried flow from 52 C to 66 C against a 45 C maximum.
     """
     _update_coordinator_config(coordinator)
 
@@ -248,6 +281,30 @@ async def test_pwm_suppression_never_commands_above_maximum_setpoint(hass, coord
     await heating_control.update(_make_demand(40.0))
 
     assert heating_control.control_setpoint == coordinator._config.limits.maximum_setpoint
+
+
+async def test_pwm_suppression_leaves_a_cold_flow_temperature_alone(hass, coordinator, monkeypatch):
+    """Upper bound only: suppression must not raise the setpoint when the water is already cold.
+
+    A clamp with a COLD_SETPOINT floor would turn flow 20 C into 22 C and command heat nobody asked for.
+    """
+    _update_coordinator_config(coordinator)
+
+    heating_control = SatHeatingControl(hass=hass, coordinator=coordinator, config=coordinator._config)
+    _enable_pwm(heating_control, PWMStatus.ON)
+    monkeypatch.setattr(heating_control._pwm, "update", lambda *args, **kwargs: None)
+
+    await coordinator.async_set_heater_state(HeaterState.ON)
+    await coordinator.async_set_boiler_temperature(20.0)
+    heating_control._device_tracker._last_flame_on_at = timestamp() - (
+            OPTIONS_DEFAULTS[CONF_MODULATION_SUPPRESSION_DELAY_SECONDS] + 1
+    )
+
+    await heating_control.update(_make_demand(40.0))
+
+    expected = 20.0 - OPTIONS_DEFAULTS[CONF_MODULATION_SUPPRESSION_OFFSET_CELSIUS]
+    assert heating_control.control_setpoint == expected
+    assert expected < COLD_SETPOINT
 
 
 async def test_pwm_flame_off_return_offset(hass, monkeypatch, coordinator):

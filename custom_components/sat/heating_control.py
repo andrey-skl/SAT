@@ -664,14 +664,11 @@ class SatHeatingControl:
 
         self._flame_off_hold_setpoint = None
         flow_offset = config.modulation_suppression_offset_celsius
-        # Suppression must never command above the configured maximum: flow temperature can sit above it
-        # (residual heat, a boiler overshoot, a closed circuit with nowhere to dissipate), and publishing
-        # flow - offset unclamped turns that into a setpoint the boiler then chases higher.
-        suppressed_setpoint = clamp(
-            flow_temperature - flow_offset,
-            COLD_SETPOINT,
-            config.limits.maximum_setpoint,
-        )
+        # The flow temperature can sit above the configured maximum (residual heat, a boiler overshoot, a
+        # closed circuit with nowhere to dissipate). Publishing flow - offset unclamped asks the boiler to
+        # hold the water there: measured 81 C water with a 79 C setpoint against a 45 C maximum.
+        # Upper bound only - a lower bound here would raise the setpoint when flow is genuinely cold.
+        suppressed_setpoint = min(flow_temperature - flow_offset, config.limits.maximum_setpoint)
 
         _LOGGER.debug(
             "Setpoint override (suppression): flow=%.1f°C offset=%.1f°C -> %.1f°C (requested=%.1f°C, maximum=%.1f°C)",
@@ -825,9 +822,11 @@ class SatHeatingControl:
             )
             return
 
-        # The offset minimum exists so the boiler is not asked to cool down in one step. It must still
-        # respect the configured maximum, otherwise a flow temperature above the maximum drags the setpoint
-        # up with it (max(requested, flow - offset) has no ceiling) and the boiler keeps chasing.
+        # The offset floor exists so the boiler is not asked to drop in one step. It must not become a
+        # ceiling-free ratchet: max(requested, flow - offset) has no upper bound, so once flow sits above the
+        # configured maximum the setpoint follows it upward and the boiler fires to meet it.
+        # Upper bound only, matching the form this fork ran in 5.0.3 - a clamp() with a COLD_SETPOINT floor
+        # would invert when maximum_setpoint is configured below it.
         maximum_setpoint = self._config.limits.maximum_setpoint
         minimum_allowed_setpoint = boiler_temperature - offset
         if requested_setpoint > previous_setpoint:
@@ -835,12 +834,14 @@ class SatHeatingControl:
         else:
             proposed_setpoint = max(requested_setpoint, min(minimum_allowed_setpoint, previous_setpoint))
 
-        self._control_setpoint = clamp(proposed_setpoint, COLD_SETPOINT, maximum_setpoint)
+        self._control_setpoint = min(proposed_setpoint, maximum_setpoint)
 
-        if proposed_setpoint != self._control_setpoint:
+        if minimum_allowed_setpoint > maximum_setpoint:
+            # The offset floor is itself above the configured maximum, so the cap governs this update and the
+            # offset-minimum messages below would name the wrong reason.
             _LOGGER.debug(
-                "Setpoint clamped to configured maximum (requested=%.1f°C, previous=%.1f°C, boiler=%.1f°C, offset=%.1f°C, proposed=%.1f°C, maximum=%.1f°C, applied=%.1f°C)",
-                requested_setpoint, previous_setpoint, boiler_temperature, offset, proposed_setpoint,
+                "Setpoint held at the configured maximum: flow is above it (requested=%.1f°C, previous=%.1f°C, boiler=%.1f°C, offset=%.1f°C, floor=%.1f°C, maximum=%.1f°C, applied=%.1f°C)",
+                requested_setpoint, previous_setpoint, boiler_temperature, offset, minimum_allowed_setpoint,
                 maximum_setpoint, self._control_setpoint,
             )
             return
