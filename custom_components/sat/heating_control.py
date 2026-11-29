@@ -664,11 +664,18 @@ class SatHeatingControl:
 
         self._flame_off_hold_setpoint = None
         flow_offset = config.modulation_suppression_offset_celsius
-        suppressed_setpoint = flow_temperature - flow_offset
+        # Suppression must never command above the configured maximum: flow temperature can sit above it
+        # (residual heat, a boiler overshoot, a closed circuit with nowhere to dissipate), and publishing
+        # flow - offset unclamped turns that into a setpoint the boiler then chases higher.
+        suppressed_setpoint = clamp(
+            flow_temperature - flow_offset,
+            COLD_SETPOINT,
+            config.limits.maximum_setpoint,
+        )
 
         _LOGGER.debug(
-            "Setpoint override (suppression): flow=%.1f°C offset=%.1f°C -> %.1f°C (requested=%.1f°C)",
-            flow_temperature, flow_offset, suppressed_setpoint, requested_setpoint,
+            "Setpoint override (suppression): flow=%.1f°C offset=%.1f°C -> %.1f°C (requested=%.1f°C, maximum=%.1f°C)",
+            flow_temperature, flow_offset, suppressed_setpoint, requested_setpoint, config.limits.maximum_setpoint,
         )
 
         self._control_setpoint = suppressed_setpoint
@@ -818,11 +825,25 @@ class SatHeatingControl:
             )
             return
 
+        # The offset minimum exists so the boiler is not asked to cool down in one step. It must still
+        # respect the configured maximum, otherwise a flow temperature above the maximum drags the setpoint
+        # up with it (max(requested, flow - offset) has no ceiling) and the boiler keeps chasing.
+        maximum_setpoint = self._config.limits.maximum_setpoint
         minimum_allowed_setpoint = boiler_temperature - offset
         if requested_setpoint > previous_setpoint:
-            self._control_setpoint = max(requested_setpoint, minimum_allowed_setpoint)
+            proposed_setpoint = max(requested_setpoint, minimum_allowed_setpoint)
         else:
-            self._control_setpoint = max(requested_setpoint, min(minimum_allowed_setpoint, previous_setpoint))
+            proposed_setpoint = max(requested_setpoint, min(minimum_allowed_setpoint, previous_setpoint))
+
+        self._control_setpoint = clamp(proposed_setpoint, COLD_SETPOINT, maximum_setpoint)
+
+        if proposed_setpoint != self._control_setpoint:
+            _LOGGER.debug(
+                "Setpoint clamped to configured maximum (requested=%.1f°C, previous=%.1f°C, boiler=%.1f°C, offset=%.1f°C, proposed=%.1f°C, maximum=%.1f°C, applied=%.1f°C)",
+                requested_setpoint, previous_setpoint, boiler_temperature, offset, proposed_setpoint,
+                maximum_setpoint, self._control_setpoint,
+            )
+            return
 
         if requested_setpoint < minimum_allowed_setpoint and self._control_setpoint == minimum_allowed_setpoint:
             _LOGGER.debug(

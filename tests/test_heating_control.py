@@ -193,6 +193,21 @@ async def test_continuous_allows_increase_when_requested_increases(heating_contr
     assert heating_control.control_setpoint == expected
 
 
+async def test_continuous_never_commands_above_maximum_setpoint(heating_control, coordinator):
+    """A flow temperature above the maximum must not drag the setpoint up with it.
+
+    Measured on an ATAG A244EC: with maximum_setpoint 45 and flow at 81.2 C, continuous control published
+    max(requested, flow - offset) = 79.2 C. The boiler then fired to meet it and pushed flow higher still,
+    because that expression has no ceiling of its own.
+    """
+    await coordinator.async_set_boiler_temperature(81.2)
+    await coordinator.async_set_heater_state(HeaterState.ON)
+
+    await heating_control.update(_make_demand(45.0))
+
+    assert heating_control.control_setpoint == coordinator._config.limits.maximum_setpoint
+
+
 async def test_pwm_suppression_applied(hass, coordinator, monkeypatch):
     _update_coordinator_config(coordinator)
 
@@ -209,6 +224,30 @@ async def test_pwm_suppression_applied(hass, coordinator, monkeypatch):
     await heating_control.update(_make_demand(40.0))
 
     assert heating_control.control_setpoint == 49.0
+
+
+async def test_pwm_suppression_never_commands_above_maximum_setpoint(hass, coordinator, monkeypatch):
+    """Suppression may hold just below the flow temperature, but never above the configured maximum.
+
+    The flow temperature can sit above the maximum (residual heat, a closed circuit with nowhere to
+    dissipate, a boiler overshoot). Publishing flow - offset unclamped then asks the boiler to keep the
+    water there, which is how a 45 C configuration produced 81 C water on the live install.
+    """
+    _update_coordinator_config(coordinator)
+
+    heating_control = SatHeatingControl(hass=hass, coordinator=coordinator, config=coordinator._config)
+    _enable_pwm(heating_control, PWMStatus.ON)
+    monkeypatch.setattr(heating_control._pwm, "update", lambda *args, **kwargs: None)
+
+    await coordinator.async_set_heater_state(HeaterState.ON)
+    await coordinator.async_set_boiler_temperature(60.0)
+    heating_control._device_tracker._last_flame_on_at = timestamp() - (
+            OPTIONS_DEFAULTS[CONF_MODULATION_SUPPRESSION_DELAY_SECONDS] + 1
+    )
+
+    await heating_control.update(_make_demand(40.0))
+
+    assert heating_control.control_setpoint == coordinator._config.limits.maximum_setpoint
 
 
 async def test_pwm_flame_off_return_offset(hass, monkeypatch, coordinator):
